@@ -34,10 +34,20 @@
 #include <scsi/scsi.h>
 #include <sys/resource.h>
 #include <sys/prctl.h>
+#include <atomic>
+#include <condition_variable>
+#include <mutex>
 
 class TCMUDevLoop;
 
 #define MAX_OPEN_FD 1048576
+
+// Initialization states for async device creation
+enum InitState {
+    INIT_PENDING = 0,   // Initialization in progress
+    INIT_READY = 1,     // Initialization completed successfully
+    INIT_FAILED = -1    // Initialization failed
+};
 
 struct obd_dev {
     ImageFile *file;
@@ -46,6 +56,13 @@ struct obd_dev {
     uint32_t inflight;
     std::thread *work;
     photon::semaphore start, end;
+
+    // Async initialization fields
+    std::atomic<int> init_state{INIT_PENDING};
+    std::thread *init_thread{nullptr};
+    std::string init_error;
+    std::mutex init_mutex;
+    std::condition_variable init_cv;
 };
 
 struct handle_args {
@@ -119,25 +136,88 @@ again:
     goto again;
 }
 
+// Wait for device initialization to complete
+// Returns: true if init succeeded, false if init failed
+static bool wait_for_init(obd_dev *odev) {
+    int state = odev->init_state.load(std::memory_order_acquire);
+    if (state == INIT_READY) {
+        return true;
+    }
+    if (state == INIT_FAILED) {
+        return false;
+    }
+
+    // Wait for initialization to complete using condition variable
+    // Use photon-friendly waiting to allow other coroutines to run
+    while ((state = odev->init_state.load(std::memory_order_acquire)) == INIT_PENDING) {
+        photon::thread_usleep(1000);  // 1ms sleep, yields to other coroutines
+    }
+
+    return state == INIT_READY;
+}
+
 void cmd_handler(struct tcmu_device *dev, struct tcmulib_cmd *cmd) {
     obd_dev *odev = (obd_dev *)tcmu_dev_get_private(dev);
-    ImageFile *file = odev->file;
+    ImageFile *file = nullptr;  // Declared here to avoid goto crossing initialization
     size_t ret = -1;
     size_t length;
 
+    // Commands that don't need ImageFile can proceed without waiting
     switch (cmd->cdb[0]) {
     case INQUIRY:
         photon::thread_yield();
         ret = tcmu_emulate_inquiry(dev, NULL, cmd->cdb, cmd->iovec, cmd->iov_cnt);
         tcmulib_command_complete(dev, cmd, ret);
-        break;
+        goto done;
 
     case TEST_UNIT_READY:
         photon::thread_yield();
+        // If still initializing, report not ready
+        if (odev->init_state.load(std::memory_order_acquire) == INIT_PENDING) {
+            tcmulib_command_complete(dev, cmd, TCMU_STS_NOT_HANDLED);
+            goto done;
+        }
+        if (odev->init_state.load(std::memory_order_acquire) == INIT_FAILED) {
+            tcmulib_command_complete(dev, cmd, TCMU_STS_HW_ERR);
+            goto done;
+        }
         ret = tcmu_emulate_test_unit_ready(cmd->cdb, cmd->iovec, cmd->iov_cnt);
         tcmulib_command_complete(dev, cmd, ret);
-        break;
+        goto done;
 
+    case MODE_SENSE:
+    case MODE_SENSE_10:
+        photon::thread_yield();
+        ret = tcmu_emulate_mode_sense(dev, cmd->cdb, cmd->iovec, cmd->iov_cnt);
+        tcmulib_command_complete(dev, cmd, ret);
+        goto done;
+
+    case MODE_SELECT:
+    case MODE_SELECT_10:
+        photon::thread_yield();
+        ret = tcmu_emulate_mode_select(dev, cmd->cdb, cmd->iovec, cmd->iov_cnt);
+        tcmulib_command_complete(dev, cmd, ret);
+        goto done;
+
+    case MAINTENANCE_IN:
+    case MAINTENANCE_OUT:
+        tcmulib_command_complete(dev, cmd, TCMU_STS_NOT_HANDLED);
+        goto done;
+
+    default:
+        break;
+    }
+
+    // Commands below require ImageFile - wait for initialization
+    if (!wait_for_init(odev)) {
+        LOG_ERROR("device initialization failed, rejecting command `", cmd->cdb[0]);
+        tcmulib_command_complete(dev, cmd, TCMU_STS_HW_ERR);
+        goto done;
+    }
+
+    file = odev->file;
+
+    switch (cmd->cdb[0]) {
     case SERVICE_ACTION_IN_16:
         photon::thread_yield();
         if (cmd->cdb[1] == READ_CAPACITY_16)
@@ -145,20 +225,6 @@ void cmd_handler(struct tcmu_device *dev, struct tcmulib_cmd *cmd) {
                                                 cmd->iovec, cmd->iov_cnt);
         else
             ret = TCMU_STS_NOT_HANDLED;
-        tcmulib_command_complete(dev, cmd, ret);
-        break;
-
-    case MODE_SENSE:
-    case MODE_SENSE_10:
-        photon::thread_yield();
-        ret = tcmu_emulate_mode_sense(dev, cmd->cdb, cmd->iovec, cmd->iov_cnt);
-        tcmulib_command_complete(dev, cmd, ret);
-        break;
-
-    case MODE_SELECT:
-    case MODE_SELECT_10:
-        photon::thread_yield();
-        ret = tcmu_emulate_mode_select(dev, cmd->cdb, cmd->iovec, cmd->iov_cnt);
         tcmulib_command_complete(dev, cmd, ret);
         break;
 
@@ -219,16 +285,13 @@ void cmd_handler(struct tcmu_device *dev, struct tcmulib_cmd *cmd) {
         }
         break;
 
-    case MAINTENANCE_IN:
-    case MAINTENANCE_OUT:
-        tcmulib_command_complete(dev, cmd, TCMU_STS_NOT_HANDLED);
-        break;
-
     default:
         LOG_ERROR("unknown command `", cmd->cdb[0]);
         tcmulib_command_complete(dev, cmd, TCMU_STS_NOT_HANDLED);
         break;
     }
+
+done:
 
     // call tcmulib_processing_complete(dev) if needed
     ++odev->aio_pending_wakeups;
@@ -323,23 +386,60 @@ static int dev_open(struct tcmu_device *dev) {
     struct timeval start;
     gettimeofday(&start, NULL);
 
-    ImageFile *file = imgservice->create_image_file(config);
-    if (file == nullptr) {
-        LOG_ERROR_RETURN(0, -EPERM, "create image file failed");
-    }
-
+    // Create obd_dev with init_state = INIT_PENDING
     obd_dev *odev = new obd_dev;
     odev->aio_pending_wakeups = 0;
     odev->inflight = 0;
-    odev->file = file;
+    odev->file = nullptr;
+    odev->init_state.store(INIT_PENDING, std::memory_order_release);
 
+    // Set placeholder values - actual values will be returned via READ_CAPACITY_16
     tcmu_dev_set_private(dev, odev);
-    tcmu_dev_set_block_size(dev, file->block_size);
-    tcmu_dev_set_num_lbas(dev, file->num_lbas);
+    tcmu_dev_set_block_size(dev, 512);  // Placeholder, will be updated via SCSI command
+    tcmu_dev_set_num_lbas(dev, 0);      // Placeholder, will be updated via SCSI command
     tcmu_dev_set_unmap_enabled(dev, true);
     tcmu_dev_set_write_cache_enabled(dev, false);
-    tcmu_dev_set_write_protect_enabled(dev, file->read_only);
+    tcmu_dev_set_write_protect_enabled(dev, false);  // Placeholder
 
+    // Make a copy of config path for the background thread
+    std::string config_path(config);
+
+    // Spawn background thread for ImageFile creation
+    odev->init_thread = new std::thread([odev, config_path]() {
+        // Initialize photon in this thread
+        photon::init(photon::INIT_EVENT_EPOLL, photon::INIT_IO_LIBCURL);
+        DEFER(photon::fini());
+
+        struct timeval init_start;
+        gettimeofday(&init_start, NULL);
+
+        LOG_INFO("async init starting for `", config_path.c_str());
+
+        ImageFile *file = imgservice->create_image_file(config_path.c_str());
+        if (file == nullptr) {
+            LOG_ERROR("async init failed for `: create image file failed", config_path.c_str());
+            odev->init_error = "create image file failed";
+            odev->init_state.store(INIT_FAILED, std::memory_order_release);
+        } else {
+            odev->file = file;
+            odev->init_state.store(INIT_READY, std::memory_order_release);
+
+            struct timeval init_end;
+            gettimeofday(&init_end, NULL);
+            uint64_t elapsed = 1000000UL * (init_end.tv_sec - init_start.tv_sec)
+                             + init_end.tv_usec - init_start.tv_usec;
+            LOG_INFO("async init completed for `, time cost ` ms", config_path.c_str(), elapsed / 1000);
+        }
+
+        // Notify waiters
+        {
+            std::lock_guard<std::mutex> lock(odev->init_mutex);
+        }
+        odev->init_cv.notify_all();
+    });
+
+    // Start TCMUDevLoop for command handling
+    // Commands will wait for init_state to become READY before accessing ImageFile
     if (imgservice->global_conf.enableThread()) {
         auto obd_th = [](obd_dev *odev, struct tcmu_device *dev) {
             photon::init(photon::INIT_EVENT_EPOLL, photon::INIT_IO_LIBCURL);
@@ -366,23 +466,41 @@ static int dev_open(struct tcmu_device *dev) {
     gettimeofday(&end, NULL);
 
     uint64_t elapsed = 1000000UL * (end.tv_sec - start.tv_sec) + end.tv_usec - start.tv_usec;
-    LOG_INFO("dev opened `, time cost ` ms", config, elapsed / 1000);
+    LOG_INFO("dev open returned for `, time cost ` ms (init continues in background)",
+             config, elapsed / 1000);
     return 0;
 }
 
 static int close_cnt = 0;
 static void dev_close(struct tcmu_device *dev) {
     obd_dev *odev = (obd_dev *)tcmu_dev_get_private(dev);
+
+    // Wait for init_thread to complete if still running
+    if (odev->init_thread != nullptr) {
+        if (odev->init_thread->joinable()) {
+            LOG_INFO("waiting for init thread to complete before closing device");
+            odev->init_thread->join();
+        }
+        delete odev->init_thread;
+        odev->init_thread = nullptr;
+    }
+
+    // Clean up device loop
     if (imgservice->global_conf.enableThread()) {
         odev->end.signal(1);
-        if (odev->work->joinable()) {
+        if (odev->work != nullptr && odev->work->joinable()) {
             odev->work->join();
         }
         delete odev->work;
     } else {
         delete odev->loop;
     }
-    delete odev->file;
+
+    // Clean up ImageFile (may be nullptr if init failed)
+    if (odev->file != nullptr) {
+        delete odev->file;
+    }
+
     delete odev;
     LOG_INFO("dev closed `", tcmu_get_path(dev));
     close_cnt++;
