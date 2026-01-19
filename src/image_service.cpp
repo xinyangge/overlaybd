@@ -29,6 +29,7 @@
 #include "overlaybd/registryfs/registryfs.h"
 #include "overlaybd/zfile/zfile.h"
 #include "overlaybd/base64.h"
+#include <cstdlib>
 #include <errno.h>
 #include <fcntl.h>
 #include <limits.h>
@@ -175,13 +176,21 @@ int ImageService::read_global_config_and_set() {
         LOG_ERROR_RETURN(0, -1, "unknown io_engine: `", ioengine);
     }
 
-    if (global_conf.enableAudit()) {
-        std::string auditPath = global_conf.auditPath();
+    // Check for LAZY_LOADING_DEBUG environment variable
+    const char *lazy_loading_debug = std::getenv("LAZY_LOADING_DEBUG");
+    bool debug_mode = (lazy_loading_debug != nullptr && std::string(lazy_loading_debug) != "0" && std::string(lazy_loading_debug) != "false");
+    if (debug_mode) {
+        LOG_INFO("LAZY_LOADING_DEBUG enabled - forcing audit log and trace level logging");
+    }
+
+    // Enable audit logging if configured or if LAZY_LOADING_DEBUG is set
+    if (global_conf.enableAudit() || debug_mode) {
+        std::string auditPath = debug_mode ? "/var/log/overlaybd-audit.log" : global_conf.auditPath();
         if (auditPath == "") {
             LOG_WARN("empty audit path, ignore audit");
         } else {
-            LOG_INFO("set audit_path:`", global_conf.auditPath());
-            default_audit_logger.log_output = new_log_output_file(global_conf.auditPath().c_str(), LOG_SIZE, LOG_NUM);
+            LOG_INFO("set audit_path:`", auditPath);
+            default_audit_logger.log_output = new_log_output_file(auditPath.c_str(), LOG_SIZE, LOG_NUM);
             if (!default_audit_logger.log_output) {
                 default_audit_logger.log_output = log_output_null;
             }
@@ -203,6 +212,11 @@ int ImageService::read_global_config_and_set() {
         log_path = global_conf.logConfig().logPath();
         log_size = global_conf.logConfig().logSizeMB() * 1024 * 1024;
         log_num = global_conf.logConfig().logRotateNum();
+    }
+
+    // Override log level to trace (0) if LAZY_LOADING_DEBUG is set
+    if (debug_mode) {
+        log_level = 0;  // Trace level (most verbose)
     }
 
     set_log_output_level(log_level);
