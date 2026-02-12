@@ -49,3 +49,16 @@ add_test(
     NAME trace_test
     COMMAND ${EXECUTABLE_OUTPUT_PATH}/trace_test
 )
+
+# Runc overlaybd smoke test - validates runc containers running on overlaybd
+add_executable(runc_overlaybd_smoke_test runc_overlaybd_smoke_test.cpp)
+target_include_directories(runc_overlaybd_smoke_test PUBLIC
+    ${PHOTON_INCLUDE_DIR}
+    ${rapidjson_SOURCE_DIR}/include
+)
+target_link_libraries(runc_overlaybd_smoke_test gtest gtest_main gflags pthread photon_static overlaybd_lib)
+
+add_test(
+    NAME runc_overlaybd_smoke_test
+    COMMAND ${EXECUTABLE_OUTPUT_PATH}/runc_overlaybd_smoke_test
+)
